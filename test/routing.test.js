@@ -2609,3 +2609,113 @@ test('a Host-supplied page form answers when the Remote table serves no section'
 })
 
 
+
+/** An image block that already carries its admitted reference, as the Host passes it on. */
+const storedImage = (id) => ({ type: 'image', attachment: { attachmentId: id, mediaType: 'image/png' } })
+
+test('the same image is analysed once and the second prompt rides the first answer', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm()
+	const trace = join(mkdtempSync(join(tmpdir(), 'image-router-cache-')), 'trace.log')
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments() })
+	apply(ctx, { vision: VISION, imageExtensions: EXTENSIONS, traceFile: trace })
+
+	const content = [ { type: 'text', text: '读一下' }, storedImage('sha256:alpha') ]
+	await controller.prompt({ sessionId: 's1', content })
+	await controller.prompt({ sessionId: 's2', content })
+
+	assert.equal(llm.calls.length, 1, 'the second paste of the same screenshot costs nothing')
+	assert.equal(controller.requests.length, 2, 'both prompts are still rewritten')
+	assert.ok(replacementText(controller.requests[1]).includes('VISION ROUTER'), 'and the second one carries the analysis')
+	const audit = readFileSync(trace, 'utf8')
+	assert.ok(audit.includes('digest-cache hit=1/1'), 'the hit is audited, so a fast second turn has an explanation')
+	rmSync(join(trace, '..'), { recursive: true, force: true })
+})
+
+test('a different image is not served from another image\'s answer', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm()
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments() })
+	apply(ctx, { vision: VISION, imageExtensions: EXTENSIONS })
+
+	await controller.prompt({ sessionId: 's1', content: [{ type: 'text', text: '读一下' }, storedImage('sha256:one')] })
+	await controller.prompt({ sessionId: 's1', content: [{ type: 'text', text: '读一下' }, storedImage('sha256:two')] })
+	assert.equal(llm.calls.length, 2, 'the key is the image, not the prompt shape')
+})
+
+test('a multi-image answer goes back to each image, in place', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm({
+		chunks: [
+			{ type: 'text-delta', text: '--- 图1 ---\n首页，深蓝背景\n--- 图2 ---\n设置页，浅色背景' },
+			{ type: 'finish', reason: 'stop' }
+		]
+	})
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments() })
+	apply(ctx, { vision: VISION, imageExtensions: EXTENSIONS, maxTokens: 900 })
+
+	await controller.prompt({
+		sessionId: 's1',
+		content: [
+			{ type: 'text', text: '这是首页' },
+			storedImage('sha256:one'),
+			{ type: 'text', text: '这是设置页' },
+			storedImage('sha256:two')
+		]
+	})
+
+	const content = controller.requests[0].content
+	assert.equal(content.length, 4, 'each image leaves exactly one text block behind')
+	assert.equal(content[0].text, '这是首页')
+	assert.ok(content[1].text.includes('图1/2'), 'the first image keeps its own segment')
+	assert.ok(content[1].text.includes('首页，深蓝背景'))
+	assert.equal(content[2].text, '这是设置页')
+	assert.ok(content[3].text.includes('图2/2'), 'the second image is answered where it stood')
+	assert.ok(content[3].text.includes('设置页，浅色背景'))
+	assert.equal(llm.calls[0].maxTokens, 1800, 'the budget scales with the image count instead of truncating')
+	assert.ok(llm.calls[0].messages[0].content[0].text.includes('本次附了 2 张图片'), 'and the answer is asked to segment itself')
+})
+
+test('a multi-image answer without markers stays one block, and is not cached per image', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm()
+	const trace = join(mkdtempSync(join(tmpdir(), 'image-router-merged-')), 'trace.log')
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments() })
+	apply(ctx, { vision: VISION, imageExtensions: EXTENSIONS, traceFile: trace })
+
+	const content = [ { type: 'text', text: '看这两张' }, storedImage('sha256:one'), storedImage('sha256:two') ]
+	await controller.prompt({ sessionId: 's1', content })
+	const blocks = controller.requests[0].content.filter((part) => part.type === 'text')
+	assert.equal(blocks.length, 2, 'one lead-in, one merged analysis')
+	assert.ok(replacementText(controller.requests[0]).includes('VISION ROUTER'))
+	const audit = readFileSync(trace, 'utf8')
+	assert.ok(audit.includes('digest-unsegmented images=2'), 'the fallback is audited rather than silent')
+
+	await controller.prompt({ sessionId: 's1', content })
+	assert.equal(llm.calls.length, 2, 'a merged answer is about the batch, so it is never reused for one image')
+	rmSync(join(trace, '..'), { recursive: true, force: true })
+})
+
+test('an answer cut off by the length budget is shown but never cached', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm({
+		chunks: [
+			{ type: 'text-delta', text: '文字内容: 只写了一半' },
+			{ type: 'finish', reason: { kind: 'max-tokens' } }
+		]
+	})
+	const trace = join(mkdtempSync(join(tmpdir(), 'image-router-truncated-')), 'trace.log')
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments() })
+	// At the ceiling there is no larger budget to retry with, which is the only way
+	// a truncated answer reaches the prompt at all.
+	apply(ctx, { vision: VISION, imageExtensions: EXTENSIONS, maxTokens: 32768, traceFile: trace })
+
+	const content = [ { type: 'text', text: '读一下' }, storedImage('sha256:half') ]
+	await controller.prompt({ sessionId: 's1', content })
+	assert.ok(replacementText(controller.requests[0]).includes('只写了一半'), 'the text the route did produce is still shown')
+	assert.ok(readFileSync(trace, 'utf8').includes('digest-truncated'), 'and the audit says it was cut off')
+
+	await controller.prompt({ sessionId: 's1', content })
+	assert.equal(llm.calls.length, 2, 'a truncated reading is never served from the cache')
+	rmSync(join(trace, '..'), { recursive: true, force: true })
+})
