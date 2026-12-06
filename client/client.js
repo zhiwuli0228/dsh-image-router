@@ -366,10 +366,14 @@ window.__ModuleLoader__.load({
 			for (const [route, profile] of Object.entries(providers)) {
 				if (profile === null || typeof profile !== 'object') continue
 				const models = Array.isArray(profile.models) ? profile.models : []
+				// The two fields are carried beyond the picker: they let the endpoint
+				// panel say which provider's credential the derived route would reuse.
+				const baseURL = typeof profile.baseURL === 'string' ? profile.baseURL : undefined
+				const apiKeyEnv = typeof profile.apiKeyEnv === 'string' ? profile.apiKeyEnv : undefined
 				for (const entry of models) {
 					const id = typeof entry === 'string' ? entry : entry !== null && typeof entry === 'object' ? entry.id : undefined
 					if (typeof id !== 'string' || id.length === 0) continue
-					rows.push({ provider: route, model: id, label: `${route} / ${id}`, source: 'configured' })
+					rows.push({ provider: route, model: id, label: `${route} / ${id}`, source: 'configured', baseURL, apiKeyEnv })
 				}
 			}
 			return rows
@@ -717,6 +721,18 @@ window.__ModuleLoader__.load({
 			const rows = candidates?.rows ?? []
 			const selectable = rows.slice()
 			/**
+			 * The provider whose credential this endpoint would reuse.
+			 *
+			 * The Host resolves the reference by base URL, so the card must say so:
+			 * otherwise the promise "your key is stored once" is invisible, and a
+			 * user who rotated a key cannot tell which copy vision reads.
+			 */
+			const normalizeBase = (value) => text(value).trim().replace(/\/+$/u, '').toLowerCase()
+			const endpointBase = normalizeBase(value.endpoint.baseURL)
+			const borrowedProvider = endpointBase.length === 0
+				? undefined
+				: rows.find((row) => row.source === 'configured' && typeof row.baseURL === 'string' && normalizeBase(row.baseURL) === endpointBase && typeof row.apiKeyEnv === 'string' && row.apiKeyEnv.length > 0)
+			/**
 			 * The route in force is ALWAYS one of the options.
 			 *
 			 * A `<select>` whose `value` matches no option silently renders its first
@@ -891,9 +907,7 @@ window.__ModuleLoader__.load({
 					])
 					: h('div', { style: styles.stack, key: 'endpoint-body' }, [
 						h('p', { style: styles.hint, key: 'why' }, [
-							'留空即交给 Host 写进 ' + PI_AI_NAMESPACE + ' 的一条路由，Key 存进凭据库（',
-							h('code', { key: 'c' }, 'IMAGE_ROUTER_VISION_API_KEY'),
-							'），不会出现在本插件的配置里。'
+							'留空即交给 Host 写进 ' + PI_AI_NAMESPACE + ' 的一条路由；Key 存进凭据库，不会出现在本插件的配置里。地址与某个已配置 provider 相同时，直接复用它的凭据，不再单独存第二份 key。'
 						]),
 						field({
 							name: 'baseURL',
@@ -903,6 +917,9 @@ window.__ModuleLoader__.load({
 							placeholder: 'https://gateway.example/v1',
 							onChange: (next) => editEndpoint({ baseURL: next })
 						}),
+						borrowedProvider === undefined
+							? null
+							: h('p', { style: styles.hint, key: 'borrow' }, `该地址与已配置的 ${borrowedProvider.provider} 相同：凭据复用它引用的 ${borrowedProvider.apiKeyEnv}，不会另存一份 key。`),
 						h('div', { style: styles.twoUp, key: 'em' }, [
 							field({
 								name: 'endpointModel',

@@ -12,8 +12,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { apply, Config, configBase, createEnv, decideRoute, discoverVisionModels, LIVE_FIELDS, liveValue, modelAcceptsImages, nameLooksLikeImage, normalizeConfig, plainConfig, promptWantsVision, sameModel, schemaForm } from '../lib/index.js'
-import { ENDPOINT_APIS, ENDPOINT_KEY_REF, ENDPOINT_PROVIDER, endpointSettingsOp, readEndpoint, routeForEndpoint, syncEndpoint } from '../lib/endpoint.js'
+import { apply, Config, configBase, createEnv, decideRoute, defaultTraceFile, discoverVisionModels, LIVE_FIELDS, liveValue, modelAcceptsImages, nameLooksLikeImage, normalizeConfig, plainConfig, promptWantsVision, sameModel, schemaForm } from '../lib/index.js'
+import { ENDPOINT_APIS, ENDPOINT_KEY_REF, ENDPOINT_PROVIDER, endpointKeyRef, endpointProfile, endpointSettingsOp, readEndpoint, routeForEndpoint, syncEndpoint } from '../lib/endpoint.js'
 
 const EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'gif']
 const VISION = { provider: 'qwen-token-plan-cn', model: 'qwen3.8-flash' }
@@ -78,14 +78,27 @@ function fakeContext(controller, llm, { controllerAvailable = true, attachments,
 	const logs = { info: [], warn: [] }
 	const disposers = []
 	const injected = []
+	const listeners = new Map()
 	const ctx = {
 		logs,
 		disposers,
 		injected,
+		listeners,
 		tools,
 		settings,
 		credentials,
 		sessionController: controllerAvailable ? controller : undefined,
+		/** Broadcast one host event, the way the settings service announces a save. */
+		emit(name, ...args) {
+			for (const listener of listeners.get(name) ?? []) listener(...args)
+		},
+		/** Cordis listener form: returns the disposer that removes this listener. */
+		on(name, listener) {
+			const set = listeners.get(name) ?? new Set()
+			set.add(listener)
+			listeners.set(name, set)
+			return () => set.delete(listener)
+		},
 		get: (key) => {
 			if (key === 'llm') return llm
 			if (key === 'attachments') return attachments
@@ -247,13 +260,17 @@ function fakeFileUploads(staged = {}) {
  * LLM double: an async stream of chunks, recording every option object, plus the
  * registry surface the plugin reads for its capability oracle.
  */
-function fakeLlm({ chunks = [{ type: 'text-delta', text: '文字内容: VISION ROUTER\n画面描述: 深蓝色背景' }, { type: 'finish', reason: 'stop' }], chunksPerCall, models = {} } = {}) {
+function fakeLlm({ chunks = [{ type: 'text-delta', text: '文字内容: VISION ROUTER\n画面描述: 深蓝色背景' }, { type: 'finish', reason: 'stop' }], chunksPerCall, models = {}, providers } = {}) {
 	const calls = []
 	const discoveries = []
 	return {
 		calls,
 		/** `provider -> model list` this fake advertises. */
 		models,
+		/** Routes this fake reports as live; defaults to the keys of `models`. */
+		listProviders() {
+			return (providers ?? Object.keys(this.models)).map((id) => ({ id, name: id }))
+		},
 		/** Every `(settingsNs, handler)` pair the plugin registered. */
 		discoveries,
 		registerModelDiscovery(settingsNs, handler) {
@@ -434,11 +451,11 @@ test('sameModel compares provider and model only', () => {
 	assert.equal(sameModel(undefined, { provider: 'a', model: 'm' }), false)
 })
 
-test('an unconfigured plugin passes images through instead of swallowing them', async () => {
-	// A fresh install has no vision route. The prompt must reach the session model's
-	// own path unchanged (so its refusal names the real reason), and the audit must
-	// explain what to do — the alternative used to be a plugin that never mounted at
-	// all, which is why the card could not be filled in.
+test('an unconfigured plugin answers with a clear diagnostic instead of a silent pass-through', async () => {
+	// A fresh install has no vision route. The prompt must still reach the session,
+	// and the reason must be readable: passing the image through let the session
+	// model refuse it with a message that never mentioned this plugin, so "images
+	// do not work" had no fix attached. The audit keeps the machine-readable line.
 	const controller = fakeController({ noSelectionApi: true })
 	const llm = fakeLlm()
 	const trace = join(mkdtempSync(join(tmpdir(), 'image-router-unconfigured-')), 'trace.log')
@@ -450,8 +467,15 @@ test('an unconfigured plugin passes images through instead of swallowing them', 
 	assert.deepEqual(result, { accepted: true, model: 'deepseek-flash' })
 	assert.equal(llm.calls.length, 0, 'no vision call is attempted without a route')
 	const forwarded = controller.requests[0]
-	assert.equal(forwarded.content.filter((part) => part.type === 'image').length, 1, 'the image is left in place')
-	assert.ok(readFileSync(trace, 'utf8').includes('no-vision-configured'), 'the audit says why nothing happened')
+	assert.equal(forwarded.content.some((part) => part.type === 'image'), false, 'the image is replaced by the diagnostic')
+	const text = forwarded.content.map((part) => part.text ?? '').join('\n')
+	assert.ok(text.includes('图片路由失败'), 'the user sees that routing failed')
+	assert.ok(text.includes('未配置视觉路由'), 'and the reason is named')
+	const audit = readFileSync(trace, 'utf8')
+	assert.ok(audit.includes('no-vision-configured'), 'the audit says why nothing was analysed')
+	assert.ok(audit.includes('digest-failure-shown'), 'and that the failure was shown')
+	assert.ok(audit.includes('kind=no-vision-configured'))
+	rmSync(join(trace, '..'), { recursive: true, force: true })
 })
 
 test('digest mode replaces prompt images with the vision answer and never touches the model', async () => {
@@ -514,7 +538,10 @@ test('a finish reason reported as an object is read, not swallowed', async () =>
 	assert.ok(audit.includes('digest-failed reason=upstream said no'), 'the adapter message reaches the audit')
 	assert.ok(audit.includes('code=SOME_BAD_CODE'), 'and so does its code')
 	assert.equal(audit.includes('digest-empty'), false, 'a reported failure is not reported as an empty answer')
-	assert.ok(controller.requests[0].content.some((part) => part.type === 'image'), 'and the image is left for the original path to judge')
+	assert.equal(controller.requests[0].content.some((part) => part.type === 'image'), false, 'the image is replaced by the diagnostic')
+	const visible = controller.requests[0].content.map((part) => part.text ?? '').join('\n')
+	assert.ok(visible.includes('upstream said no'), 'the adapter message is visible to the user too')
+	assert.ok(visible.includes('SOME_BAD_CODE'), 'and so is its code')
 	rmSync(join(trace, '..'), { recursive: true, force: true })
 })
 
@@ -589,7 +616,7 @@ test('digest mode sends the admitted images to the vision route as a one-shot ca
 	rmSync(join(trace, '..'), { recursive: true, force: true })
 })
 
-test('digest mode keeps the image when the vision call fails', async () => {
+test('digest mode surfaces a routing failure as readable text', async () => {
 	const controller = fakeController({ noSelectionApi: true })
 	const llm = fakeLlm({ chunks: [{ type: 'text-delta', text: 'partial' }, { type: 'finish', reason: 'error' }] })
 	const attachments = fakeAttachments()
@@ -601,10 +628,15 @@ test('digest mode keeps the image when the vision call fails', async () => {
 
 	assert.deepEqual(result, { accepted: true, model: 'deepseek-flash' }, 'the prompt is still admitted')
 	const forwarded = controller.requests[0]
-	assert.equal(forwarded.content.some((part) => part.type === 'image'), true, 'the image is left for the original path to judge')
-	assert.equal(forwarded.content.some((part) => typeof part.text === 'string' && part.text.includes('图片分析')), false)
+	assert.equal(forwarded.content.some((part) => part.type === 'image'), false, 'the image is replaced by the failure diagnostic')
+	const text = forwarded.content.map((part) => part.text ?? '').join('\n')
+	assert.ok(text.includes('图片路由失败'), 'the user sees that routing failed')
+	assert.ok(text.includes('调用报错'), 'and the reason category')
+	const audit = readFileSync(trace, 'utf8')
+	assert.ok(audit.includes('digest-failed'))
+	assert.ok(audit.includes('digest-failure-shown'), 'and that the failure was shown to the user')
+	assert.ok(audit.includes('kind=digest-failed'))
 	assert.equal(controller.calls.length, 0)
-	assert.ok(readFileSync(trace, 'utf8').includes('digest-failed'))
 	rmSync(join(trace, '..'), { recursive: true, force: true })
 })
 
@@ -980,14 +1012,20 @@ test('switch mode accepts a facade that re-exports the selection primitives', as
 	assert.deepEqual(controller.calls, [VISION])
 })
 
-test('switch mode disables itself when no selection API exists anywhere', () => {
+test('switch mode falls back to digest when no selection API exists anywhere', async () => {
+	// 0.2.x removed the selection primitives. Before, choosing switch mode there
+	// silently disabled every image path: the prompt was not even wrapped. Now the
+	// mode is read per prompt and switch degrades to digest, so images still work.
 	const controller = fakeController({ noSelectionApi: true })
 	const original = controller.prompt
-	const ctx = fakeContext(controller)
+	const ctx = fakeContext(controller, fakeLlm(), { attachments: fakeAttachments() })
 	apply(ctx, { mode: 'switch', vision: VISION, text: TEXT, imageExtensions: EXTENSIONS })
-	assert.equal(controller.prompt, original)
-	assert.equal(ctx.logs.warn.length, 1)
-	assert.ok(ctx.logs.warn[0].includes('model-selection API'))
+	assert.notEqual(controller.prompt, original, 'the prompt is still wrapped — switch degrades, it does not disable')
+	assert.equal(ctx.logs.warn.length, 0, 'a degrade is not a warning')
+	assert.ok(ctx.logs.info.some((message) => message.includes('fall back to digest')), 'the info line explains the fallback')
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(controller.requests[0].content.some((part) => part.type === 'image'), false, 'the image is digested instead of skipped')
 })
 
 test('apply registers describe_image with a JSON-Schema definition', () => {
@@ -1198,6 +1236,32 @@ function fakeCredentials() {
 	}
 }
 
+/**
+ * Settings double shaped like 0.2.x: no `register`, a section projected by
+ * `describe()` and written by `mutate()`. `save` mimics the card's write by
+ * replacing the described value and announcing it the way the real service does.
+ */
+function fakeDescribedSettings(initial = {}, ns = 'image-router') {
+	const state = { value: { ...initial }, mutations: [] }
+	const settings = {
+		state,
+		describes: 0,
+		describe() {
+			this.describes++
+			return [{ ns, value: JSON.parse(JSON.stringify(state.value)), revision: 0 }]
+		},
+		async mutate(namespace, ops) {
+			state.mutations.push({ namespace, ops })
+		},
+		/** Simulate the card's save: the described value changes, an event follows. */
+		save(next, emit) {
+			state.value = { ...state.value, ...next }
+			emit?.('settings/document-updated', ns, 1)
+		}
+	}
+	return settings
+}
+
 test('apply registers the editable settings namespace and honours a saved override', async () => {
 	const controller = fakeController({ noSelectionApi: true })
 	const llm = fakeLlm()
@@ -1250,6 +1314,377 @@ test('a settings service without register is a traced no-op, not a failed activa
 	await controller.prompt({ sessionId: 's1', content: IMAGE })
 	assert.equal(llm.calls[0].provider, VISION.provider)
 	rmSync(join(trace, '..'), { recursive: true, force: true })
+})
+
+test('a 0.2.x section save reaches the next decision without a re-apply', async () => {
+	// Regression: on 0.2.x `installSettings` returned at `settings-unsupported` and
+	// nothing watched the section, so a route saved in the card only took effect
+	// when the host happened to re-apply the entry — which is how a user ends up
+	// saying "I switched the model and it still uses the old one".
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm()
+	const settings = fakeDescribedSettings({ vision: VISION })
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments(), settings })
+	apply(ctx, { vision: VISION })
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(llm.calls[0].provider, VISION.provider)
+
+	settings.save({ vision: { provider: 'other-route', model: 'other-vision' } }, ctx.emit)
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(llm.calls[1].provider, 'other-route', 'the saved route is in force immediately')
+	assert.equal(llm.calls[1].model, 'other-vision')
+	assert.equal(controller.calls.length, 0, 'still no session-model change')
+})
+
+test('a 0.2.x section under a bundle-prefixed entry id is live-tracked too', async () => {
+	// A bundle-inserted row can surface as `include:image-router` (the card already
+	// resolves that spelling; the Host tracker used to only accept the bare id).
+	// A save there must reach the next decision the same way.
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm()
+	const settings = fakeDescribedSettings({ vision: VISION }, 'include:image-router')
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments(), settings })
+	apply(ctx, { vision: VISION })
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(llm.calls[0].provider, VISION.provider)
+
+	settings.save({ vision: { provider: 'other-route', model: 'other-vision' } }, ctx.emit)
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(llm.calls[1].provider, 'other-route', 'the prefixed section is live-tracked, not waiting for a re-apply')
+	assert.equal(llm.calls[1].model, 'other-vision')
+})
+
+test('a mode switched in the section takes effect on the next image without a re-apply', async () => {
+	// The wrapper used to be fixed at mount, so a mode saved in the card only acted
+	// after the host happened to re-apply the entry. Now the mode is read per
+	// prompt: digest -> switch acts on the very next image turn.
+	const controller = fakeController()
+	const llm = fakeLlm()
+	const settings = fakeDescribedSettings({ vision: VISION })
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments(), settings })
+	apply(ctx, { mode: 'digest', vision: VISION, text: TEXT, imageExtensions: EXTENSIONS })
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(controller.requests.length, 1, 'digest admits the prompt')
+	assert.equal(controller.calls.length, 0, 'digest never changes the session model')
+
+	settings.save({ mode: 'switch', vision: VISION }, ctx.emit)
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.deepEqual(controller.calls, [VISION], 'the switched mode is in force on the next prompt')
+
+	settings.save({ mode: 'digest', vision: VISION }, ctx.emit)
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.deepEqual(controller.calls, [VISION], 'switching back to digest stops lending the route again')
+	assert.equal(controller.requests.length, 3, 'every prompt is still admitted')
+})
+
+test('a 0.2.x section save for another namespace is not mistaken for ours', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm()
+	const settings = fakeDescribedSettings({ vision: VISION })
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments(), settings })
+	apply(ctx, { vision: VISION })
+
+	settings.state.value = { vision: { provider: 'elsewhere-route', model: 'elsewhere-vision' } }
+	ctx.emit('settings/document-updated', 'llm-pi-ai', 2)
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(llm.calls[0].provider, VISION.provider, 'another namespace never re-routes this plugin')
+})
+
+test('a failing describe keeps the route in force instead of blanking it', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm()
+	const settings = fakeDescribedSettings({ vision: VISION })
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments(), settings })
+	apply(ctx, { vision: VISION })
+
+	settings.describe = () => {
+		throw new Error('settings store busy')
+	}
+	ctx.emit('settings/document-updated', 'image-router', 2)
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(llm.calls[0].provider, VISION.provider, 'a transient read failure must not drop a working route')
+})
+
+test('the derived route borrows the key reference of a provider on the same gateway', () => {
+	// Regression: the endpoint tier always stored its key under
+	// IMAGE_ROUTER_VISION_API_KEY. Pointed at a gateway the profile already
+	// configures, that created a SECOND copy of one secret — rotating the real key
+	// left the copy stale, and every vision call answered 401 naming a reference
+	// the user never created.
+	const endpoint = { baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', model: 'qwen3.8-max', api: 'openai-completions', images: true }
+	const providers = {
+		'qwen-token-plan-cn': {
+			baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/',
+			apiKeyEnv: 'QWEN_TOKEN_PLAN_CN_API_KEY'
+		}
+	}
+	const resolved = endpointKeyRef(endpoint, providers)
+	assert.equal(resolved.ref, 'QWEN_TOKEN_PLAN_CN_API_KEY', 'one key serves chat and vision')
+	assert.equal(resolved.inheritedFrom, 'qwen-token-plan-cn')
+	assert.equal(endpointProfile(endpoint, providers).apiKeyEnv, 'QWEN_TOKEN_PLAN_CN_API_KEY', 'the written route names the borrowed reference')
+})
+
+test('an explicit apiKeyEnv always wins, and our own derived route is never borrowed from', () => {
+	const endpoint = { baseURL: 'https://gateway.example/v1', model: 'm', api: 'openai-completions', apiKeyEnv: 'MY_GATEWAY_KEY' }
+	const providers = {
+		same: { baseURL: 'https://gateway.example/v1', apiKeyEnv: 'SAME_KEY' }
+	}
+	assert.equal(endpointKeyRef(endpoint, providers).ref, 'MY_GATEWAY_KEY')
+
+	const selfOnly = { [ENDPOINT_PROVIDER]: { baseURL: 'https://gateway.example/v1', apiKeyEnv: 'STALE_KEY' } }
+	const plain = { baseURL: 'https://gateway.examvle/v1' }
+	assert.equal(endpointKeyRef({ ...endpoint, apiKeyEnv: undefined }, selfOnly).ref, ENDPOINT_KEY_REF, 'a stale derived route is not a source of truth')
+	assert.equal(endpointKeyRef({ ...plain, baseURL: 'https://unrelated.example/v1' }, providers).ref, ENDPOINT_KEY_REF, 'a gateway no provider knows keeps its own reference')
+})
+
+test('the write op carries the borrowed reference, so a typed key lands where chat reads it', async () => {
+	const endpoint = readEndpoint({
+		baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+		model: 'qwen3.8-max',
+		apiKey: 'sk-card-typed'
+	}, 'endpoint', [])
+	const providers = {
+		'qwen-token-plan-cn': { baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', apiKeyEnv: 'QWEN_TOKEN_PLAN_CN_API_KEY' }
+	}
+	const op = endpointSettingsOp(endpoint, () => undefined, () => providers)
+	assert.equal(op.value.apiKeyEnv, 'QWEN_TOKEN_PLAN_CN_API_KEY')
+
+	// `syncEndpoint` resolves the reference from the written profile, so the
+	// credential write cannot drift from the route that will read it.
+	const settings = { mutation: undefined, async mutate(ns, ops) { this.mutation = { ns, ops } } }
+	const credentials = fakeCredentials()
+	await syncEndpoint({ settings, credentials, readProfile: () => op.value, readProviders: () => providers }, endpoint)
+	assert.deepEqual(credentials.sets, [{ ref: 'QWEN_TOKEN_PLAN_CN_API_KEY', value: 'sk-card-typed' }])
+})
+
+test('a derived route left by an earlier endpoint is withdrawn on the next apply', async () => {
+	// `lastEndpointSignature` starts as '', which used to mean "nothing was ever
+	// written here" — so a stale derived route survived every restart, keeping the
+	// key it was created with, while the card showed a plain `vision` route.
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm()
+	const settings = fakeSettings()
+	const trace = join(mkdtempSync(join(tmpdir(), 'image-router-stale-')), 'trace.log')
+	const stale = { apiKeyEnv: 'IMAGE_ROUTER_VISION_API_KEY', baseURL: 'https://old.example/v1', api: 'openai-completions', models: [{ id: 'old', input: ['text', 'image'] }] }
+	// describe/get answers the route a previous endpoint tier pushed.
+	settings.get = (ns) => (ns === 'llm-pi-ai' ? { providers: { [ENDPOINT_PROVIDER]: stale } } : undefined)
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments(), settings, credentials: fakeCredentials() })
+	apply(ctx, { vision: VISION, traceFile: trace })
+	await flush()
+	await flush()
+
+	const unset = settings.mutations.find((entry) => entry.ops.some((op) => op.op === 'unset' && op.path.join('.') === `providers.${ENDPOINT_PROVIDER}`))
+	assert.ok(unset, 'the stale derived route is unset, not left to shadow nothing forever')
+	assert.ok(readFileSync(trace, 'utf8').includes('endpoint-withdrawn'), 'the withdrawal is audited')
+	rmSync(join(trace, '..'), { recursive: true, force: true })
+})
+
+test('a schema-shaped empty endpoint never hides the route the base declares', async () => {
+	// Regression: the endpoint tier used to be judged by the PRESENCE of
+	// `vision.endpoint`. A schema materializes an unset optional object as `{}`, so
+	// a section that said nothing about the endpoint still won the tier — the base
+	// provider/model were dropped, `vision` resolved to nothing, and images passed
+	// through unanalysed while the card looked correctly configured.
+	const raw = { vision: VISION }
+	const env = createEnv({ get: () => undefined }, raw, normalizeConfig(raw), () => {})
+	env.setOverrides({ vision: { endpoint: {}, maxTokens: 900 } })
+	assert.deepEqual(env.config.vision, { provider: VISION.provider, model: VISION.model }, 'the declared route survives an empty endpoint object')
+
+	const blank = createEnv({ get: () => undefined }, raw, normalizeConfig(raw), () => {})
+	blank.setOverrides({ vision: { endpoint: { baseURL: '', model: '', api: '', name: '', apiKeyEnv: '', apiKey: '', images: true }, maxTokens: 900 } })
+	assert.deepEqual(blank.config.vision, { provider: VISION.provider, model: VISION.model }, 'nor does a row of blank fields count as a choice')
+})
+
+test('an endpoint write refused by the host transaction is retried, not dropped', async () => {
+	// Regression: `apply` runs inside the host's HMR transaction, where
+	// `settings.mutate` is refused with "HMR transactions cannot be nested". The
+	// derived route was therefore never written, and the audit made it look like a
+	// routing error. The sync is now deferred and retried with a climbing backoff.
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm()
+	const trace = join(mkdtempSync(join(tmpdir(), 'image-router-nested-')), 'trace.log')
+	let refusals = 2
+	const settings = {
+		mutations: [],
+		async mutate(ns, ops) {
+			if (refusals > 0) {
+				refusals--
+				throw new Error('HMR transactions cannot be nested')
+			}
+			this.mutations.push({ ns, ops })
+		},
+		describe: () => [],
+		get: () => undefined
+	}
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments(), settings, credentials: fakeCredentials() })
+	apply(ctx, {
+		vision: { provider: 'qwen-token-plan-cn', model: 'qwen3.8-flash', endpoint: { baseURL: 'https://gateway.example/v1', model: 'qwen3.8-max' } },
+		traceFile: trace
+	})
+	// Backoff is 0, 250, 700 ms: wait past two refusals.
+	await new Promise((resolve) => setTimeout(resolve, 1100))
+
+	assert.equal(refusals, 0, 'both refusals were consumed by retries')
+	const wrote = settings.mutations.some((entry) => entry.ns === 'llm-pi-ai' && entry.ops.some((op) => op.op === 'set' && op.path.join('.') === 'providers.image-router-vision'))
+	assert.ok(wrote, 'the derived route lands once the transaction is over')
+	const log = readFileSync(trace, 'utf8')
+	assert.ok(log.includes('endpoint-route-failed'), 'each refusal is still audited')
+	rmSync(join(trace, '..'), { recursive: true, force: true })
+})
+
+test('a first install analyses images without being told which model to use', async () => {
+	// Regression: the plugin required a second, separate choice before it would do
+	// anything. A deployment that already served an image-capable model and its key
+	// still got "not configured" — so a fresh install looked broken until someone
+	// opened the card and picked a route the plugin could have found itself.
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm({
+		models: {
+			'text-route': [{ provider: 'text-route', id: 'text-only', name: 'Text', inputModalities: ['text'] }],
+			'vision-route': [{ provider: 'vision-route', id: 'vl-1', name: 'VL', inputModalities: ['text', 'image'] }]
+		}
+	})
+	const attachments = fakeAttachments()
+	const trace = join(mkdtempSync(join(tmpdir(), 'image-router-auto-')), 'trace.log')
+	const ctx = fakeContext(controller, llm, { attachments })
+	// NOTE: no `vision` at all.
+	apply(ctx, { traceFile: trace })
+
+	await controller.prompt({ sessionId: 'session-auto', content: IMAGE })
+
+	assert.equal(llm.calls.length, 1, 'the deployment\'s own image-capable route is used')
+	assert.equal(llm.calls[0].provider, 'vision-route')
+	assert.equal(llm.calls[0].model, 'vl-1')
+	assert.equal(controller.calls.length, 0, 'the session model is still never touched')
+	const forwarded = controller.requests[0]
+	assert.equal(forwarded.content.some((part) => part.type === 'image'), false, 'the image was replaced by its analysis')
+	const audit = readFileSync(trace, 'utf8')
+	assert.ok(audit.includes('vision-discover provider=vision-route model=vl-1 evidence=declared'), 'the inferred route and its evidence are audited')
+	assert.ok(audit.includes('via=declared'), 'the decision line says the route was inferred, not configured')
+	rmSync(join(trace, '..'), { recursive: true, force: true })
+})
+
+test('an inferred route prefers the provider the text route already uses', async () => {
+	// The common single-key deployment: one gateway serves both. Picking it means
+	// the vision call shares the credential that already works.
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm({
+		models: {
+			other: [{ provider: 'other', id: 'vl-other', inputModalities: ['text', 'image'] }],
+			preferred: [{ provider: 'preferred', id: 'vl-preferred', inputModalities: ['text', 'image'] }]
+		},
+		providers: ['other', 'preferred']
+	})
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments() })
+	apply(ctx, { text: { provider: 'preferred', model: 'text' } })
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(llm.calls[0].provider, 'preferred', 'the text route\'s provider wins')
+})
+
+test('a model whose id names a vision family is used when no route declares modalities', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm({
+		models: {
+			gateway: [
+				{ provider: 'gateway', id: 'plain-text', name: 'Text' },
+				{ provider: 'gateway', id: 'qwen-vl-plus', name: 'VL' }
+			]
+		}
+	})
+	const trace = join(mkdtempSync(join(tmpdir(), 'image-router-name-')), 'trace.log')
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments() })
+	apply(ctx, { traceFile: trace })
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(llm.calls[0].model, 'qwen-vl-plus', 'the id hint is the fallback evidence')
+	assert.ok(readFileSync(trace, 'utf8').includes('evidence=name'))
+	rmSync(join(trace, '..'), { recursive: true, force: true })
+})
+
+test('an explicit card route always outranks what discovery would find', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm({
+		models: { discovered: [{ provider: 'discovered', id: 'vl', inputModalities: ['text', 'image'] }] }
+	})
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments() })
+	apply(ctx, { vision: VISION })
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+	assert.equal(llm.calls[0].provider, VISION.provider, 'a configured route is never overridden by discovery')
+})
+
+test('with nothing image-capable to find, the images become a readable diagnostic and the miss is audited', async () => {
+	const controller = fakeController({ noSelectionApi: true })
+	const llm = fakeLlm({ models: { only: [{ provider: 'only', id: 'text-only', inputModalities: ['text'] }] } })
+	const trace = join(mkdtempSync(join(tmpdir(), 'image-router-miss-')), 'trace.log')
+	const ctx = fakeContext(controller, llm, { attachments: fakeAttachments() })
+	apply(ctx, { traceFile: trace })
+
+	await controller.prompt({ sessionId: 's1', content: IMAGE })
+
+	assert.equal(llm.calls.length, 0, 'no side call is attempted')
+	const forwarded = controller.requests[0]
+	assert.equal(forwarded.content.some((part) => part.type === 'image'), false, 'the images are replaced by the diagnostic')
+	const text = forwarded.content.map((part) => part.text ?? '').join('\n')
+	assert.ok(text.includes('图片路由失败'), 'the user sees that no route was found')
+	assert.ok(text.includes('未配置视觉路由'), 'and what to do about it')
+	const audit = readFileSync(trace, 'utf8')
+	assert.ok(audit.includes('vision-discover-miss'), 'the reason there was no analysis is recorded')
+	assert.ok(audit.includes('kind=no-vision-configured'), 'and that the miss was shown')
+	rmSync(join(trace, '..'), { recursive: true, force: true })
+})
+
+test('the audit writes to a default file when the profile names none', async () => {
+	// Regression: with no `traceFile`, `createTrace` returned a no-op, so a
+	// deployment had no evidence at all — "images are not recognised" arrived with
+	// nothing to read, and a later fix looked like it repaired itself.
+	const home = mkdtempSync(join(tmpdir(), 'image-router-home-'))
+	const previous = process.env.DSH_HOME
+	process.env.DSH_HOME = home
+	try {
+		const defaultPath = defaultTraceFile()
+		assert.equal(defaultPath, join(home, 'logs', 'image-router.log'), 'the default lives under the harness home')
+
+		const controller = fakeController({ noSelectionApi: true })
+		const ctx = fakeContext(controller, fakeLlm(), { attachments: fakeAttachments() })
+		apply(ctx, { vision: VISION })
+		await controller.prompt({ sessionId: 's1', content: IMAGE })
+
+		const audit = readFileSync(defaultPath, 'utf8')
+		assert.ok(audit.includes('mounted mode=digest'), 'the audit exists without being configured')
+		assert.ok(audit.includes('digest session=s1'), 'and records the decision')
+	} finally {
+		if (previous === undefined) delete process.env.DSH_HOME
+		else process.env.DSH_HOME = previous
+		rmSync(home, { recursive: true, force: true })
+	}
+})
+
+test('an explicit "off" turns the default audit file off', async () => {
+	const home = mkdtempSync(join(tmpdir(), 'image-router-off-'))
+	const previous = process.env.DSH_HOME
+	process.env.DSH_HOME = home
+	try {
+		const controller = fakeController({ noSelectionApi: true })
+		const ctx = fakeContext(controller, fakeLlm(), { attachments: fakeAttachments() })
+		apply(ctx, { vision: VISION, traceFile: 'off' })
+		await controller.prompt({ sessionId: 's1', content: IMAGE })
+		assert.throws(() => readFileSync(join(home, 'logs', 'image-router.log'), 'utf8'), 'nothing was written')
+	} finally {
+		if (previous === undefined) delete process.env.DSH_HOME
+		else process.env.DSH_HOME = previous
+		rmSync(home, { recursive: true, force: true })
+	}
 })
 
 test('apply ignores a settings override that does not validate', async () => {
